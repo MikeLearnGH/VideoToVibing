@@ -1,45 +1,69 @@
 ---
 name: VideoToVibing
-description: 用户发来视频（如小红书/B站的产品演示录屏）并问"这个是怎么做的"时使用。流程：视频抽帧+OCR+线上源码取证 → 输出有证据的分析报告 → 与用户商量确定差异化功能需求 → 产出需求文档与开发文档。触发词包括"分析这个视频""这个怎么做的""按这个视频做一个""视频转需求"。
+description: 用户发来视频链接/分享口令（如小红书、B站、抖音、X、YouTube 等）或本地视频文件（产品演示录屏），并问"这个是怎么做的"时使用。流程：自动解析视频链接（失败则回退引导本地视频）→ 视频抽帧+OCR+线上源码取证 → 输出有证据的分析报告 → 与用户商量确定差异化功能需求 → 产出需求文档与开发文档。触发词包括"分析这个视频""这个怎么做的""按这个视频做一个""视频转需求"，或直接粘贴视频分享链接。
 ---
 
-# VideoToVibing：视频 → 分析 → 商量 → 需求/开发文档
+# VideoToVibing：链接/视频 → 分析 → 商量 → 需求/开发文档
 
 把「看到一个好东西 → 拆解它 → 做出自己的版本」变成一条可复用的流水线。
 
 ```
-视频 ──▶ 抽帧长图 ──▶ OCR文字证据 ──▶ 线上源码取证 ──▶ 分析报告
-                                                          │
-                                                          ▼
-                                        与用户商量（差异化功能）
-                                                          │
-                                                          ▼
-                                        需求确认（最小闭环+数值）
-                                                          │
-                                                          ▼
-                                  docs/需求文档.md + docs/开发文档.md
+分享链接 / 本地视频 ──▶ 自动解析下载（若受阻则提示提供本地视频）
+                            │
+                            ▼
+              抽帧长图 ──▶ OCR文字证据 ──▶ 线上源码取证 ──▶ 分析报告
+                                                            │
+                                                            ▼
+                                          与用户商量（差异化功能）
+                                                            │
+                                                            ▼
+                                          需求确认（最小闭环+数值）
+                                                            │
+                                                            ▼
+                                    docs/需求文档.md + docs/开发文档.md
 ```
 
 ## 目录约定
 
-- 分析素材：`<项目>/analysis/`（抽帧、拼图、OCR 结果、抓取的源码）
+- 分析素材：`<项目>/analysis/`（解析下载的源视频与元信息、抽帧、拼图、OCR 结果、抓取的源码）
 - 交付文档：`<项目>/docs/`
 - 脚本目录：`SKILL_SCRIPTS="$HOME/.claude/skills/VideoToVibing/scripts"`（Windows Git Bash 下同样生效），不要在每个项目里重复写脚本
-- 输入兼容：若用户先发的是小红书/B站分享链接且受登录墙或网络权限阻拦，引导用户提供本地录屏/视频文件；拿到视频中出现的公开域名后直接用 `curl` 取证
 
-## 第 0 步：环境准备
+## 第 0 步：环境准备与输入获取（支持直接粘贴视频链接）
 
-确认 `ffmpeg`、`ffprobe`、`python` 可用。OCR 环境**必须装在项目内的 venv 里，不要动系统 Python**：
+确认 `ffmpeg`、`ffprobe`、`python` 可用。解析与 OCR 环境**必须装在项目内的 venv 里，不要动系统 Python**：
 
 ```bash
 python -m venv analysis/.venv
 # Windows:
-analysis/.venv/Scripts/python.exe -m pip install rapidocr-onnxruntime pillow
+analysis/.venv/Scripts/python.exe -m pip install rapidocr-onnxruntime pillow yt-dlp
 # macOS/Linux:
-analysis/.venv/bin/python -m pip install rapidocr-onnxruntime pillow
+analysis/.venv/bin/python -m pip install rapidocr-onnxruntime pillow yt-dlp
 ```
 
-`rapidocr-onnxruntime` 自带中文模型，不需要 GPU。
+`rapidocr-onnxruntime` 自带中文模型，不需要 GPU；`yt-dlp` 用于解析主流视频站点。
+
+### 情况 A：用户发来的是视频链接或带口令的分享文案（优先自动解析！）
+
+不要一上来就让用户手动下载！先直接调用 `fetch_video.py` 自动提取 URL、跟踪短链（如 `xhslink.com`、`b23.tv` 等）并尝试拉取视频与帖子标题/简介：
+
+```bash
+<venv-python> "$SKILL_SCRIPTS/fetch_video.py" --input "<用户粘贴的整段分享文本或URL>" --out analysis/source
+```
+
+然后用 `Read` 读取 `analysis/source/meta.json`（UTF-8）：
+
+- **`"ok": true`（解析成功）**：
+  - 拿到本地视频路径 `video_path`（通常为 `analysis/source/video.mp4`），直接进入 **第 1 步**！
+  - 同时留意 `meta.json` 中的 `title` 与 `description`——博主往往会在正文/简介里直接写出所用技术栈、开源地址或线上体验域名，这本身就是极高价值的一手证据。
+- **`"ok": false`（退出码 2，解析受阻回退）**：
+  - 读取 `meta.json` 里的 `reason_zh` 和 `hint_zh`（如触发平台登录墙、反爬验证、纯图文非视频、或当前运行环境无外网权限）。
+  - **此时再向用户说明具体受阻原因**，礼貌请用户将视频保存到本地或手机/电脑录屏后提供本地文件路径，拿到后再继续第 1 步。
+  - *注：除非用户明确提出并授权读取本机浏览器登录态，否则不要擅自传 `--cookies-from-browser`。*
+
+### 情况 B：用户直接提供了本地视频文件
+
+跳过链接解析，直接将 `<视频路径>` 指向该本地文件进入 **第 1 步**。
 
 ## 第 1 步：视频 → 可分析的素材
 
@@ -73,7 +97,7 @@ ffmpeg -i "<视频>" -filter:v "select='gt(scene,0.35)',showinfo" -f null - 2>&1
 
 ### ⚠️ 关键坑：Windows 控制台会把中文打成乱码
 
-**任何中文结果一律写 UTF-8 文件后用 `Read` 读，禁止直接 print 到控制台**（GBK 终端下 `python -c "print(...)"` 输出的是 `���`）。查询过滤也一样：结果写文件，不要打印。
+**任何中文结果一律写 UTF-8 文件后用 `Read` 读，禁止直接 print 到控制台**（GBK 终端下 `python -c "print(...)"` 输出的是 ``）。查询过滤也一样：结果写文件，不要打印。
 
 ### 关键帧放大 OCR
 
@@ -89,7 +113,7 @@ ffmpeg -ss <秒> -i "<视频>" -frames:v 1 -q:v 2 analysis/hires/t<秒>.jpg
 **重点找四类证据**：
 1. 制作方式：prompt 文本、代码注释里的 AI 工具名、生成阶段标签
 2. 技术栈：文档截图里的「技术构成 / 前端 / 后端」段落
-3. 线上入口：地址栏域名、下载链接
+3. 线上入口：地址栏域名、下载链接（以及 `meta.json` 简介中提到的网址）
 4. 功能清单：UI 文字、菜单、地图、聊天内容
 
 ## 第 3 步：外部取证（若视频里是线上产品）
@@ -125,7 +149,7 @@ curl -sSL --max-time 25 -o analysis/site/index.html https://<域名>/
 6. **复刻路线**：分阶段，每阶段可独立运行
 
 **规则**：
-- 每条结论标证据来源（视频时间戳 / 文件名）
+- 每条结论标证据来源（视频时间戳 / 简介 / 文件名）
 - 推断单独标「推测」，不得与实测混排
 - 不写逐帧流水账，按系统讲
 - 先回答用户当下问的问题，再展开
@@ -174,12 +198,15 @@ curl -sSL --max-time 25 -o analysis/site/index.html https://<域名>/
 ## 脚本速查
 
 ```bash
-# 抽帧 + 竖版长条拼图（喂给 Read 看图）
-python scripts/make_strips.py --video V --out DIR [--interval 3] [--width 1080] [--cols 2] [--rows 7]
+# 0. 解析分享链接/口令并下载视频（失败退出码 2，详见 meta.json）
+<venv-python> scripts/fetch_video.py --input "<分享文本或URL>" --out analysis/source
 
-# 全帧 OCR → jsonl + digest（喂给 Read 读文字）
+# 1. 抽帧 + 竖版长条拼图（喂给 Read 看图）
+<venv-python> scripts/make_strips.py --video V --out DIR [--interval 3] [--width 1080] [--cols 2] [--rows 7]
+
+# 2. 全帧 OCR → jsonl + digest（喂给 Read 读文字）
 <venv-python> scripts/ocr_frames.py --frames DIR --out FILE.jsonl [--interval 3]
 
-# 单帧/裁剪放大 OCR
+# 3. 单帧/裁剪放大 OCR
 <venv-python> scripts/ocr_crop.py --frame F --out FILE.txt [--scale 2] [--box l,t,r,b]
 ```
